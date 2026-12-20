@@ -1,0 +1,147 @@
+import /system/etc/init/hw/init.rc
+import /system/etc/init
+import /system_ext/etc/init
+import /vendor/etc/init
+import /odm/etc/init
+import /product/etc/init
+
+# The vendor_modprobe domain may only exec /vendor/bin/modprobe, and the stock
+# 5.10 form (-a -d /vendor_dlkm/lib/modules) is what that tool accepts on this image.
+
+service liuqin_wlan_load /vendor/bin/modprobe -a -d /vendor_dlkm/lib/modules cnss_prealloc wlan
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:vendor_modprobe:s0
+
+service liuqin_cdsp_load /vendor/bin/modprobe -a -d /vendor_dlkm/lib/modules cdsp-loader
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:vendor_modprobe:s0
+
+service liuqin_cam_load /vendor/bin/modprobe -a -d /vendor_dlkm/lib/modules ispv3_mfd_dev ispv3_cam_dev camera
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:vendor_modprobe:s0
+
+service liuqin_kbd_load /vendor/bin/modprobe -a -d /vendor_dlkm/lib/modules nanosic_driver
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:vendor_modprobe:s0
+
+service liuqin_bt_load /vendor/bin/modprobe -a -d /vendor_dlkm/lib/modules btpower
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:vendor_modprobe:s0
+
+
+service liuqin_lb_load /vendor/bin/modprobe -a -d /vendor_dlkm/lib/modules lb
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:vendor_modprobe:s0
+
+# The vendor qti-testscripts hook is started on boot_completed with an
+# SELinux domain that is absent from the OS4 policy and a script that does not
+# exist on /product. Override it with a harmless no-op so init no longer aborts
+# with SIGABRT and leaves tombstones on every boot.
+service qti-testscripts /system/bin/sh -c true
+    class late_start
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:shell:s0
+    override
+
+# Deep sleep (Settings "深度休眠") defaults to enabled on this port, independent
+# of the tablet settings switch.  PowerKeeper's long-idle deep sleep state
+# machine is gated by Settings.Secure sec_pc_config_scenario_policies_open.
+service liuqin_deepsleep_on /system/bin/cmd settings put secure sec_pc_config_scenario_policies_open 1
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:ksu:s0
+
+on early-init
+    stop iorapd
+    stop minetd
+    setprop persist.sys.deep_sleep.enable true
+    # Use the native QTI/AGM hardware-offload A2DP path.  The kernel now
+    # enables the WCN3990 SLIMbus port before CONNECT_SINK and activates the
+    # SLIMbus channel during .prepare(), matching stock 5.10 before graph_start.
+    setprop persist.bluetooth.a2dp_offload.disabled false
+    setprop persist.bluetooth.a2dp_offload.cap "sbc-aac-aptx-aptxhd-ldac-lhdc"
+    setprop ro.lmk.delay_monitors_until_boot true
+    mount none /dev/liuqin-module-handoff /dev/liuqin-module-handoff bind
+    mount none none /dev/liuqin-module-handoff remount bind ro nosuid nodev noexec
+    mount none /vendor /dev/liuqin-module-handoff/vendor-original bind
+    mount overlay overlay /vendor ro lowerdir=/dev/liuqin-module-handoff/vendor-lower:/dev/liuqin-module-handoff/vendor-original
+    mount none /dev/liuqin-module-handoff/modules /vendor_dlkm/lib/modules bind
+
+on zygote-start
+    start liuqin_wlan_load
+    start liuqin_cdsp_load
+    start liuqin_cam_load
+    start liuqin_kbd_load
+    start liuqin_bt_load
+    start liuqin_lb_load
+
+# Bootloader default cmdline sets cpufreq.default_governor=performance for fast
+# first boot. The stock ROM later switches to the "walt" governor, which this
+# kernel does not provide, leaving the CPUs pinned at max forever. Reproduce the
+# intended behaviour: keep performance during boot, settle on schedutil after.
+# Dirty writeback limits are kernel defaults, so no extra init service is needed.
+on property:sys.boot_completed=1
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_governor schedutil
+    write /sys/devices/system/cpu/cpufreq/policy4/scaling_governor schedutil
+    write /sys/devices/system/cpu/cpufreq/policy7/scaling_governor schedutil
+    # Match the stock vendor schedutil tuning: no rate limit (immediate ramp).
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 0
+    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/rate_limit_us 0
+    write /sys/devices/system/cpu/cpufreq/policy7/schedutil/rate_limit_us 0
+    start liuqin_deepsleep_on
+    start liuqin_sepolicy
+
+# millet_monitor is the Xiaomi "millet" freeze/handshake monitor.  The 6.6
+# port has no millet driver (vendor binary only; donor module is 6.18), so it
+# exits at once and init restarts it every ~5 s.  The user's MiLink works
+# without it, so replace the binary with a blocking stub early (before the
+# vendor trigger starts it).  Pure ramdisk/init fix, no KernelSU module.
+service liuqin_millet_mask /system/bin/sh /dev/liuqin-module-handoff/millet_mask.sh
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:ksu:s0
+
+on late-init
+    start liuqin_millet_mask
+
+# Apply the crash_dump ptrace allow rule without a KernelSU module.
+service liuqin_sepolicy /data/adb/ksud sepolicy apply /dev/liuqin-module-handoff/crash_dump.rule
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+    seclabel u:r:ksu:s0
